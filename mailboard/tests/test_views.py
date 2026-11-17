@@ -204,6 +204,43 @@ class TestDashboardApi(TestCase):
         self.assertEqual(len(data["messages"]), 1)
         self.assertEqual(data["messages"][0]["author"], "Client Char")
 
+    def test_detail_includes_creator_corporation_ticker(self):
+        self.client.force_login(self.staff)
+        data = self.client.get(reverse("mailboard:api_ticket_detail", args=[self.ticket.pk])).json()
+        self.assertEqual(data["creator_character"]["corporation_ticker"], "WYT")
+
+    def test_list_includes_creator_corporation_ticker(self):
+        self.client.force_login(self.staff)
+        data = self.client.get(reverse("mailboard:api_tickets")).json()
+        self.assertEqual(data["tickets"][0]["creator_character"]["corporation_ticker"], "WYT")
+
+    @patch(f"{VIEWS_PATH}.notify_ticket_assignment")
+    def test_admin_assigning_notifies_new_assignee(self, mock_notify):
+        admin = create_user(1003, "Board Admin", ["mailboard.mailboard_admin"])
+        self.client.force_login(admin)
+        response = self.client.post(
+            reverse("mailboard:api_ticket_assign", args=[self.ticket.pk]),
+            json.dumps({"user_id": self.other_staff.pk}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.assignee, self.other_staff)
+        mock_notify.assert_called_once_with(self.ticket, self.other_staff, actor=admin)
+
+    @patch(f"{VIEWS_PATH}.notify_ticket_assignment")
+    def test_unassigning_does_not_notify(self, mock_notify):
+        admin = create_user(1003, "Board Admin", ["mailboard.mailboard_admin"])
+        self.ticket.assign_to(self.other_staff)
+        self.client.force_login(admin)
+        response = self.client.post(
+            reverse("mailboard:api_ticket_assign", args=[self.ticket.pk]),
+            json.dumps({"user_id": None}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(mock_notify.called)
+
     def test_detail_404_for_unknown_ticket(self):
         self.client.force_login(self.staff)
         response = self.client.get(reverse("mailboard:api_ticket_detail", args=[999]))
@@ -278,3 +315,59 @@ class TestDashboardApi(TestCase):
         response = self._reply(self.ticket, "send", "Mine now")
         self.assertEqual(response.status_code, 409)
         self.assertFalse(self.ticket.messages.filter(type=TicketMessage.TYPE_STAFF).exists())
+
+
+@patch(f"{VIEWS_PATH}.MAILBOARD_TICKET_PAGE_SIZE", 2)
+class TestTicketPagination(TestCase):
+    def setUp(self):
+        self.staff = create_user(1001, "Staff Member", ["mailboard.board_staff"])
+        self.creator = create_character(1101, "Client Char")
+        for index in range(5):
+            create_ticket_direct(self.creator, title=f"Ticket {index}")
+
+    def _page(self, **params):
+        self.client.force_login(self.staff)
+        response = self.client.get(reverse("mailboard:api_tickets"), params)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_reports_pagination_metadata(self):
+        data = self._page()
+        self.assertEqual(data["page"], 1)
+        self.assertEqual(data["page_size"], 2)
+        self.assertEqual(data["total"], 5)
+        self.assertEqual(data["total_pages"], 3)
+        self.assertEqual(len(data["tickets"]), 2)
+
+    def test_returns_requested_page(self):
+        page1 = [t["id"] for t in self._page(page=1)["tickets"]]
+        page2 = [t["id"] for t in self._page(page=2)["tickets"]]
+        page3 = [t["id"] for t in self._page(page=3)["tickets"]]
+        self.assertEqual(len(page1), 2)
+        self.assertEqual(len(page2), 2)
+        self.assertEqual(len(page3), 1)
+        self.assertEqual(set(page1) | set(page2) | set(page3), set(Ticket.objects.values_list("pk", flat=True)))
+        # pages do not overlap
+        self.assertFalse(set(page1) & set(page2))
+        self.assertFalse(set(page2) & set(page3))
+
+    def test_clamps_page_beyond_the_last_one(self):
+        data = self._page(page=99)
+        self.assertEqual(data["page"], 3)
+        self.assertEqual(len(data["tickets"]), 1)
+
+    def test_invalid_page_falls_back_to_the_first_one(self):
+        data = self._page(page="not-a-number")
+        self.assertEqual(data["page"], 1)
+        data = self._page(page=0)
+        self.assertEqual(data["page"], 1)
+        data = self._page(page=-3)
+        self.assertEqual(data["page"], 1)
+
+    def test_pagination_metadata_on_empty_result(self):
+        Ticket.objects.all().delete()
+        data = self._page()
+        self.assertEqual(data["tickets"], [])
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["page"], 1)
+        self.assertEqual(data["total_pages"], 1)

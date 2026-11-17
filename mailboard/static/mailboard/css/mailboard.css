@@ -38,3 +38,16 @@
     margin-right: 6px;
     vertical-align: middle;
 }
+
+/* Page input in the dashboard pager: .form-control is width:100%, which as a
+   flex item would squeeze the surrounding label and "of N" text. */
+.mb-page-input {
+    flex: 0 0 auto;
+    width: 4.5rem;
+    text-align: center;
+}
+
+.mb-page-info {
+    white-space: nowrap;
+    margin-left: 0.35rem;
+}

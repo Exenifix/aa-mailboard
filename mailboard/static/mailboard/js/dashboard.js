@@ -30,12 +30,18 @@
     const ticketAssigneeEl = document.getElementById("mb-ticket-assignee");
     const lockNoticeEl = document.getElementById("mb-lock-notice");
     const lockBtn = document.getElementById("mb-btn-lock");
+    const pagePrevBtn = document.getElementById("mb-page-prev");
+    const pageNextBtn = document.getElementById("mb-page-next");
+    const pageInputEl = document.getElementById("mb-page-input");
+    const pageInfoEl = document.getElementById("mb-page-info");
 
     let currentTicketId = null;
     let currentTicket = null;
     let lastTicketJson = null;
     let suppressCategoryChange = false;
     let suppressAssigneeChange = false;
+    let currentPage = 1;
+    let totalPages = 1;
 
     function esc(text) {
         const div = document.createElement("div");
@@ -92,15 +98,77 @@
         if (filterAll.checked) {
             params.set("all", "1");
         }
+        params.set("page", String(currentPage));
         fetch(ticketsUrl + "?" + params.toString(), {
             headers: { Accept: "application/json" },
         })
             .then((response) => response.json())
-            .then((data) => renderTicketList(data.tickets || []))
+            .then((data) => {
+                totalPages = Number(data.total_pages) || 1;
+                currentPage = Number(data.page) || 1;
+                renderTicketList(data.tickets || []);
+                renderPager();
+            })
             .catch(() => {
                 listEl.innerHTML =
                     '<div class="list-group-item text-danger">Failed to load tickets.</div>';
+                renderPager();
             });
+    }
+
+    function renderPager() {
+        pageInputEl.max = String(totalPages);
+        pageInputEl.disabled = totalPages <= 1;
+        pageInfoEl.textContent = "of\u00A0" + totalPages;
+        // Never clobber what the user is currently typing (polling refreshes).
+        if (document.activeElement !== pageInputEl) {
+            pageInputEl.value = String(currentPage);
+        }
+        pagePrevBtn.disabled = currentPage <= 1;
+        pageNextBtn.disabled = currentPage >= totalPages;
+    }
+
+    function goToPage(page) {
+        const target = Math.min(Math.max(page, 1), totalPages);
+        if (target === currentPage) {
+            return;
+        }
+        currentPage = target;
+        loadTickets();
+    }
+
+    // Read the page input, clamp it into [1, totalPages] and navigate.
+    function commitPageInput() {
+        const parsed = parseInt(pageInputEl.value, 10);
+        const target = Number.isNaN(parsed)
+            ? currentPage
+            : Math.min(Math.max(parsed, 1), totalPages);
+        pageInputEl.value = String(target);
+        goToPage(target);
+    }
+
+    function resetPage() {
+        currentPage = 1;
+        // Filter changes move focus to the filter controls, so this cannot
+        // interrupt typing - but keep the input honest while the list reloads.
+        pageInputEl.value = "1";
+    }
+
+    function ticketHref(ticketId) {
+        const params = new URLSearchParams(window.location.search);
+        params.set("ticket", String(ticketId));
+        return "?" + params.toString();
+    }
+
+    function syncTicketUrl(ticketId) {
+        if (ticketId) {
+            window.history.replaceState({}, "", ticketHref(ticketId));
+            return;
+        }
+        const params = new URLSearchParams(window.location.search);
+        params.delete("ticket");
+        const query = params.toString();
+        window.history.replaceState({}, "", query ? "?" + query : window.location.pathname);
     }
 
     function renderTicketList(tickets) {
@@ -112,7 +180,9 @@
         listEl.innerHTML = tickets
             .map(
                 (ticket) =>
-                    '<a href="#" class="list-group-item list-group-item-action' +
+                    '<a href="' +
+                    ticketHref(ticket.id) +
+                    '" class="list-group-item list-group-item-action' +
                     (ticket.id === currentTicketId ? " active" : "") +
                     '" data-ticket-id="' +
                     ticket.id +
@@ -146,10 +216,17 @@
         fetch(ticketsUrl + "/" + ticketId, {
             headers: { Accept: "application/json" },
         })
-            .then((response) => response.json())
-            .then((ticket) => {
+            .then((response) =>
+                response.json().then((data) => ({ ok: response.ok, data: data }))
+            )
+            .then((result) => {
+                if (!result.ok) {
+                    showError(result.data.error || "Ticket not found.");
+                    return;
+                }
                 currentTicketId = ticketId;
-                renderTicket(ticket);
+                renderTicket(result.data);
+                syncTicketUrl(ticketId);
                 loadTickets();
             })
             .catch(() => showError("Failed to load the ticket."));
@@ -214,10 +291,16 @@
             ticketAssigneeEl.value = ticket.assignee_id ? String(ticket.assignee_id) : "";
             suppressAssigneeChange = false;
         }
+        const corpTicker = ticket.creator_character.corporation_ticker;
         metaEl.innerHTML =
             "Created by " +
             portrait(ticket.creator_character.id) +
             esc(ticket.creator_character.name) +
+            (corpTicker
+                ? ' <span class="badge bg-light text-dark border">[' +
+                  esc(corpTicker) +
+                  "]</span>"
+                : "") +
             " on " +
             new Date(ticket.created_at).toLocaleString() +
             " via " +
@@ -431,8 +514,24 @@
         ticketAssigneeEl.addEventListener("change", changeAssignee);
     }
     [filterCategory, filterStatus, filterAll].forEach((el) =>
-        el.addEventListener("change", loadTickets)
+        el.addEventListener("change", () => {
+            resetPage();
+            loadTickets();
+        })
     );
+    pagePrevBtn.addEventListener("click", () => goToPage(currentPage - 1));
+    pageNextBtn.addEventListener("click", () => goToPage(currentPage + 1));
+    pageInputEl.addEventListener("change", commitPageInput);
+    pageInputEl.addEventListener("blur", commitPageInput);
+    pageInputEl.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            commitPageInput();
+        } else if (event.key === "Escape") {
+            pageInputEl.value = String(currentPage);
+            pageInputEl.blur();
+        }
+    });
 
     // real-time updates: poll while the tab is visible
     setInterval(() => {
@@ -445,5 +544,13 @@
         }
     }, POLL_INTERVAL_MS);
 
-    loadTickets();
+    // open a ticket passed in from the outside (discord, notifications, ...)
+    const initialTicketId = Number(
+        new URLSearchParams(window.location.search).get("ticket")
+    );
+    if (initialTicketId) {
+        openTicket(initialTicketId);
+    } else {
+        loadTickets();
+    }
 })();

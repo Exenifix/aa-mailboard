@@ -13,6 +13,9 @@ MAILBOARD_MAX_OPEN_TICKETS = getattr(settings, "MAILBOARD_MAX_OPEN_TICKETS", 10)
 # (web interface rate limit).
 MAILBOARD_TICKET_CREATE_COOLDOWN = getattr(settings, "MAILBOARD_TICKET_CREATE_COOLDOWN", 60)
 
+# Number of tickets shown per page on the staff dashboard.
+MAILBOARD_TICKET_PAGE_SIZE = getattr(settings, "MAILBOARD_TICKET_PAGE_SIZE", 10)
+
 # How many times sending of a single pending eve mail may fail with a
 # permanent (4xx) error before it is dropped and admins are notified.
 MAILBOARD_MAX_SEND_ATTEMPTS = getattr(settings, "MAILBOARD_MAX_SEND_ATTEMPTS", 10)

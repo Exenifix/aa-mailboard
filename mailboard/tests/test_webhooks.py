@@ -1,6 +1,8 @@
 from unittest.mock import patch
 
+from django.conf import settings
 from django.test import TestCase
+from django.urls import reverse
 
 from ..models import DiscordWebhook, TicketCategory
 from ..tasks import notify_ticket_webhooks
@@ -52,3 +54,34 @@ class TestNotifyTicketWebhooks(TestCase):
         mock_post.side_effect = requests_lib.ConnectionError
         ticket = create_ticket_direct(self.creator, category=self.category)
         notify_ticket_webhooks(ticket.pk)  # must not raise
+
+    def test_embed_links_to_the_specific_ticket(self, mock_post):
+        ticket = create_ticket_direct(self.creator, category=self.category)
+        notify_ticket_webhooks(ticket.pk)
+        payload = mock_post.call_args.kwargs["json"]
+        expected = f"{settings.SITE_URL}{reverse('mailboard:dashboard')}?ticket={ticket.pk}"
+        self.assertEqual(payload["embeds"][0]["url"], expected)
+
+    def test_message_has_go_to_ticket_button(self, mock_post):
+        ticket = create_ticket_direct(self.creator, category=self.category)
+        notify_ticket_webhooks(ticket.pk)
+        payload = mock_post.call_args.kwargs["json"]
+        action_rows = payload["components"]
+        self.assertEqual(len(action_rows), 1)
+        button = action_rows[0]["components"][0]
+        self.assertEqual(button["type"], 2)  # button
+        self.assertEqual(button["style"], 5)  # link button
+        self.assertEqual(button["label"], "Go to ticket")
+        self.assertEqual(button["url"], payload["embeds"][0]["url"])
+
+    def test_button_and_embed_stay_within_discord_limits(self, mock_post):
+        ticket = create_ticket_direct(self.creator, category=self.category)
+        ticket.messages.update(content="x" * 8000)
+        ticket.title = "y" * 255
+        ticket.save()
+        notify_ticket_webhooks(ticket.pk)
+        payload = mock_post.call_args.kwargs["json"]
+        embed = payload["embeds"][0]
+        self.assertLessEqual(len(embed["description"]), 4096)
+        self.assertLessEqual(len(embed["url"]), 2048)
+        self.assertLessEqual(len(payload["components"][0]["components"][0]["url"]), 2048)

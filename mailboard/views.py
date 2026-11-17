@@ -25,6 +25,7 @@ from esi.models import Token
 from .app_settings import (
     MAILBOARD_MAX_OPEN_TICKETS,
     MAILBOARD_TICKET_CREATE_COOLDOWN,
+    MAILBOARD_TICKET_PAGE_SIZE,
 )
 from .core import add_staff_message, add_staff_note, create_staff_ticket, create_ticket, queue_closed_mail
 from .models import (
@@ -37,6 +38,7 @@ from .models import (
     User,
 )
 from .providers import ESI_MAIL_SCOPES, esi
+from .tasks import notify_ticket_assignment
 
 logger = get_extension_logger(__name__)
 
@@ -227,6 +229,7 @@ def _ticket_to_dict(ticket: Ticket) -> dict:
         "creator_character": {
             "id": ticket.creator_character.character_id,
             "name": ticket.creator_character.character_name,
+            "corporation_ticker": ticket.creator_character.corporation_ticker,
         },
         "assignee": _user_display(ticket.assignee) if ticket.assignee else None,
         "assignee_id": ticket.assignee_id,
@@ -248,7 +251,12 @@ def _user_display(user) -> str:
 @staff_api_required
 @require_GET
 def api_tickets(request: HttpRequest):
-    """List tickets. By default only open, unassigned tickets and open assigned to me tickets are shown."""
+    """List tickets, paginated.
+
+    By default only open, unassigned tickets and open tickets assigned to the
+    requesting user are shown. The response carries ``page``, ``total_pages``,
+    ``total`` and ``page_size`` next to the ticket list.
+    """
     tickets = Ticket.objects.select_related("category", "creator_character", "assignee__profile__main_character")
     if request.GET.get("all") != "1":
         tickets = tickets.filter(Q(is_closed=False) & (Q(assignee=None) | Q(assignee=request.user)))
@@ -267,7 +275,25 @@ def api_tickets(request: HttpRequest):
         tickets = tickets.filter(category=None)
     elif category:
         tickets = tickets.filter(category_id=category)
-    return JsonResponse({"tickets": [_ticket_to_dict(ticket) for ticket in tickets[:200]]})
+
+    page_size = MAILBOARD_TICKET_PAGE_SIZE
+    try:
+        page = max(int(request.GET.get("page", 1)), 1)
+    except ValueError:
+        page = 1
+    total = tickets.count()
+    total_pages = max((total + page_size - 1) // page_size, 1)
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+    return JsonResponse(
+        {
+            "tickets": [_ticket_to_dict(ticket) for ticket in tickets[offset : offset + page_size]],
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "total": total,
+        }
+    )
 
 
 @login_required
@@ -434,6 +460,7 @@ def api_ticket_assign(request: HttpRequest, ticket_id: int):
         ticket.assigned_at = timezone.now()
         # an existing lock transfers to the new assignee
         ticket.save(update_fields=["assignee", "assigned_at", "updated_at"])
+        notify_ticket_assignment(ticket, user, actor=request.user)
         logger.info("Ticket #%d assigned to %s by %s", ticket.pk, user, request.user)
     else:
         ticket.assignee = None

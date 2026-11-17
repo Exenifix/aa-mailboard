@@ -51,6 +51,29 @@
                         {% translate "Contact character" %}
                     </button>
                 </div>
+                <div class="d-flex justify-content-between align-items-center mb-2 pb-2 border-bottom"
+                     id="mb-ticket-pager">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="mb-page-prev">
+                        {% translate "Previous" %}
+                    </button>
+                    <span class="d-flex align-items-center gap-1">
+                        <label class="text-muted small mb-0" for="mb-page-input">
+                            {% translate "Page" %}
+                        </label>
+                        <input type="number"
+                               class="form-control form-control-sm mb-page-input"
+                               id="mb-page-input"
+                               min="1"
+                               max="1"
+                               step="1"
+                               value="1"
+                               inputmode="numeric">
+                        <span class="text-muted small mb-page-info" id="mb-page-info"></span>
+                    </span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="mb-page-next">
+                        {% translate "Next" %}
+                    </button>
+                </div>
                 <div class="list-group" id="mb-ticket-list"></div>
             </div>
             <div class="col-lg-7">

@@ -16,7 +16,16 @@ character. New tickets can additionally be announced via Discord webhooks.
 - Tickets from eve mail and the web, in one dashboard
 - Replies from staff are sent to the client via eve mail; clients can answer
   those mails to continue the conversation on the same ticket
-- Ticket categories, per-category Discord webhook notifications
+- Ticket categories, per-category Discord webhook notifications; the webhook
+  message shows a truncated preview of the first message and carries a
+  "Go to ticket" link button
+- Paginated ticket list on the staff dashboard (page size configurable via
+  `MAILBOARD_TICKET_PAGE_SIZE`)
+- Deep links: `…/mailboard/dashboard?ticket=123` opens that ticket directly,
+  so links from Discord, notifications or colleagues work as-is
+- The author's corporation ticker is shown in the ticket overview
+- Staff assigned to a ticket get an individual notification with a preview of
+  the latest message and a link to the ticket
 - Ticket claiming with automatic release after an inactivity timeout
 - Max open tickets per user and a creation rate limit
 - Mail reply correlation uses a per-ticket secret **and** a sender check, so
@@ -81,6 +90,7 @@ Name | Description | Default
 `MAILBOARD_TICKET_ASSIGNEE_TIMEOUT` | Days after which an assigned ticket becomes unassigned again. `0` disables the timeout. | `3`
 `MAILBOARD_MAX_OPEN_TICKETS` | Max concurrently open tickets per user (web interface) | `10`
 `MAILBOARD_TICKET_CREATE_COOLDOWN` | Minimum seconds between ticket creations per user (web interface) | `60`
+`MAILBOARD_TICKET_PAGE_SIZE` | Tickets shown per page on the staff dashboard | `10`
 `MAILBOARD_MAX_SEND_ATTEMPTS` | Permanent send failures before an outgoing mail is dropped (admins are notified) | `10`
 `MAILBOARD_ESI_COMPATIBILITY_DATE` | ESI compatibility date for the OpenAPI client | `"2026-08-18"`
 

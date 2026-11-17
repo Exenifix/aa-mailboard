@@ -51,6 +51,47 @@ logger = get_extension_logger(__name__)
 # Max mails sent per run of send_pending_mails to stay within ESI rate limits.
 MAX_MAILS_PER_RUN = 20
 
+# How much of a message is included as a preview in notifications.
+NOTIFICATION_PREVIEW_LENGTH = 500
+
+
+def ticket_url(ticket: Ticket) -> str:
+    """Absolute URL that opens the given ticket on the staff dashboard."""
+    return f"{settings.SITE_URL}{reverse('mailboard:dashboard')}?ticket={ticket.pk}"
+
+
+def ticket_message_preview(ticket: Ticket) -> str:
+    """Truncated preview of the most recent non-note message of a ticket."""
+    message = ticket.messages.exclude(type=TicketMessage.TYPE_NOTE).order_by("-timestamp").first()
+    if not message:
+        return ""
+    return truncate(message.content.replace("\n", " ").strip(), NOTIFICATION_PREVIEW_LENGTH)
+
+
+def notify_ticket_assignment(ticket: Ticket, assignee, actor=None) -> None:
+    """Notify the new assignee individually that a ticket has been assigned.
+
+    Notifications about assigning a ticket to yourself (locking, replying to an
+    unassigned ticket) are skipped, as are assignments to nobody.
+    """
+    if not assignee:
+        return
+    if actor is not None and assignee.pk == actor.pk:
+        return
+    preview = ticket_message_preview(ticket)
+    message = f"You've been assigned ticket **#{ticket.pk}**: {ticket.title}"
+    if preview:
+        message += f"\n\nLatest message: {preview}"
+    message += f"\n\n[Go to ticket]({ticket_url(ticket)})"
+    notify_throttled(
+        f"ticket_assigned_{ticket.pk}_{assignee.pk}",
+        assignee,
+        "Ticket assigned to you",
+        message,
+        level="warning",
+    )
+    logger.info("Notified %s about assignment to ticket #%d", assignee, ticket.pk)
+
 
 def _get_owner_token(owner: BoardOwner) -> Token | None:
     """Return a valid token with mail scopes for a board owner, or None."""
@@ -279,7 +320,8 @@ def _process_mail(
                 f"ticket_new_message_{m.pk}",
                 ticket.assignee,
                 "New message in ticket",
-                f"You've got a new message in your ticket **#{ticket.pk}**. Please check it on [dashboard]({settings.SITE_URL}{reverse('mailboard:dashboard')})!",
+                f"You've got a new message in ticket **#{ticket.pk}**. "
+                f"Please check it on [the dashboard]({ticket_url(ticket)})!",
             )
         return
 
@@ -457,11 +499,12 @@ def notify_ticket_webhooks(ticket_id: int) -> None:
         return
 
     first_message = ticket.messages.filter(type=TicketMessage.TYPE_CLIENT).first()
+    url = ticket_url(ticket)
     payload = {
         "username": "Mail Board",
         "embeds": [
             {
-                "url": f"{settings.SITE_URL}{reverse('mailboard:dashboard')}",
+                "url": url,
                 "title": truncate(
                     f"New ticket #{ticket.pk}: {ticket.title}",
                     DISCORD_EMBED_TITLE_MAX,
@@ -487,6 +530,20 @@ def notify_ticket_webhooks(ticket_id: int) -> None:
                         "value": ticket.get_source_display(),
                         "inline": True,
                     },
+                ],
+            }
+        ],
+        # link button at the bottom of the message, opening the ticket directly
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 5,
+                        "label": "Go to ticket",
+                        "url": url,
+                    }
                 ],
             }
         ],

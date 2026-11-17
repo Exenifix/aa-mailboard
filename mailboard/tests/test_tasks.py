@@ -7,7 +7,13 @@ from django.utils import timezone
 from esi.exceptions import HTTPClientError
 
 from ..models import PendingEveMail, Ticket, TicketMessage
-from ..tasks import check_assignee_timeouts, collect_mails, send_pending_mails
+from ..tasks import (
+    check_assignee_timeouts,
+    collect_mails,
+    notify_ticket_assignment,
+    send_pending_mails,
+    ticket_url,
+)
 from .utils import (
     create_board_owner,
     create_character,
@@ -268,3 +274,57 @@ class TestAssigneeTimeouts(TestCase):
         check_assignee_timeouts()
         ticket.refresh_from_db()
         self.assertEqual(ticket.assignee, self.staff)
+
+
+@patch(f"{TASKS_PATH}.notify_throttled")
+class TestAssignmentNotification(TestCase):
+    def setUp(self):
+        self.assignee = create_user(1001, "Assignee", ["mailboard.board_staff"])
+        self.actor = create_user(1002, "Board Admin", ["mailboard.mailboard_admin"])
+        self.creator = create_character(1101, "Client Char")
+        self.ticket = create_ticket_direct(self.creator, title="Broken thing")
+
+    def test_notifies_assignee_with_preview_and_ticket_link(self, mock_notify):
+        notify_ticket_assignment(self.ticket, self.assignee, actor=self.actor)
+        mock_notify.assert_called_once()
+        message_id, user, title, message = mock_notify.call_args.args
+        self.assertEqual(user, self.assignee)
+        self.assertIn("Ticket assigned to you", title)
+        self.assertEqual(message_id, f"ticket_assigned_{self.ticket.pk}_{self.assignee.pk}")
+        # truncated preview of the last message plus a deep link to the ticket
+        self.assertIn("Please help", message)
+        self.assertIn(self.ticket.title, message)
+        self.assertIn(ticket_url(self.ticket), message)
+        self.assertIn(f"?ticket={self.ticket.pk}", message)
+
+    def test_skips_notification_when_assigning_to_yourself(self, mock_notify):
+        notify_ticket_assignment(self.ticket, self.assignee, actor=self.assignee)
+        mock_notify.assert_not_called()
+
+    def test_skips_notification_without_assignee(self, mock_notify):
+        notify_ticket_assignment(self.ticket, None, actor=self.actor)
+        mock_notify.assert_not_called()
+
+    def test_notification_without_actor_always_fires(self, mock_notify):
+        notify_ticket_assignment(self.ticket, self.assignee)
+        mock_notify.assert_called_once()
+
+    def test_preview_excludes_staff_notes(self, mock_notify):
+        TicketMessage.objects.create(
+            ticket=self.ticket,
+            type=TicketMessage.TYPE_NOTE,
+            staff=self.actor,
+            content="internal note that must not leak",
+        )
+        notify_ticket_assignment(self.ticket, self.assignee, actor=self.actor)
+        message = mock_notify.call_args.args[3]
+        self.assertNotIn("internal note that must not leak", message)
+        self.assertIn("Please help", message)
+
+    def test_preview_is_truncated(self, mock_notify):
+        self.ticket.messages.update(content="x" * 8000)
+        notify_ticket_assignment(self.ticket, self.assignee, actor=self.actor)
+        message = mock_notify.call_args.args[3]
+        self.assertIn("…", message)
+        # preview plus title and link must stay well below the raw content
+        self.assertLess(len(message), 1500)
