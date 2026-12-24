@@ -235,6 +235,7 @@ def _ticket_to_dict(ticket: Ticket) -> dict:
         "assignee_id": ticket.assignee_id,
         "is_closed": ticket.is_closed,
         "is_locked": ticket.is_locked,
+        "is_suspended": ticket.is_suspended,
         "has_new_messages": ticket.has_new_messages,
         "source": ticket.source,
         "created_at": ticket.created_at.isoformat(),
@@ -370,6 +371,11 @@ def api_ticket_reply(request: HttpRequest, ticket_id: int):
             {"error": "This ticket is locked by " f"{_user_display(ticket.assignee)}."},
             status=409,
         )
+    if ticket.is_suspended and action in ("send", "send_close"):
+        return JsonResponse(
+            {"error": "This ticket is suspended; messages cannot be sent. Only internal notes may be added."},
+            status=400,
+        )
     if ticket.is_closed and action == "close":
         return JsonResponse({"error": "This ticket is already closed."}, status=400)
 
@@ -383,7 +389,8 @@ def api_ticket_reply(request: HttpRequest, ticket_id: int):
         ticket.has_new_messages = False
         ticket.is_locked = False
         ticket.save(update_fields=["is_closed", "has_new_messages", "is_locked", "updated_at"])
-        queue_closed_mail(ticket)
+        if not ticket.is_suspended:
+            queue_closed_mail(ticket)
         logger.info("Ticket #%d closed by %s", ticket.pk, request.user)
 
     return JsonResponse(_ticket_to_dict(ticket))

@@ -8,6 +8,7 @@ import requests
 from allianceauth.services.tasks import QueueOnce
 from celery import shared_task
 from django.conf import settings
+from django.db import transaction
 from django.urls import reverse
 
 from django.utils import timezone
@@ -26,7 +27,7 @@ from .app_settings import (
     MAILBOARD_MAX_SEND_ATTEMPTS,
     MAILBOARD_TICKET_ASSIGNEE_TIMEOUT,
 )
-from .core import add_client_message, create_ticket
+from .core import add_client_message, build_close_mail_body, create_ticket
 from .helpers import (
     DISCORD_EMBED_DESC_MAX,
     DISCORD_EMBED_TITLE_MAX,
@@ -54,10 +55,65 @@ MAX_MAILS_PER_RUN = 20
 # How much of a message is included as a preview in notifications.
 NOTIFICATION_PREVIEW_LENGTH = 500
 
+# ESI error marker returned when a recipient has a CSPA charge set up which the
+# sending character is not allowed to pay.
+CSPA_ERROR_MARKER = "contactcostnotapproved"
+
 
 def ticket_url(ticket: Ticket) -> str:
     """Absolute URL that opens the given ticket on the staff dashboard."""
     return f"{settings.SITE_URL}{reverse('mailboard:dashboard')}?ticket={ticket.pk}"
+
+
+def is_cspa_charge_error(exc: BaseException) -> bool:
+    """Whether an ESI exception means the recipient requires an approved CSPA charge."""
+    candidates = [str(exc)]
+    data = getattr(exc, "data", None)
+    if data is not None:
+        candidates.append(str(data))
+        if isinstance(data, dict):
+            candidates.extend(str(value) for value in data.values())
+        else:
+            for attr in ("error", "detail", "details", "message"):
+                value = getattr(data, attr, None)
+                if value is not None:
+                    candidates.append(str(value))
+            model_dump = getattr(data, "model_dump", None)
+            if callable(model_dump):
+                try:
+                    candidates.append(str(model_dump()))
+                except Exception:
+                    logger.debug("Could not dump ESI error data", exc_info=True)
+    text = " ".join(candidates).lower()
+    return CSPA_ERROR_MARKER in text or "contact cost not approved" in text
+
+
+def notify_ticket_owner_about_suspension(ticket: Ticket, *, closed: bool = False) -> None:
+    """Alert the ticket's assignee that the ticket was suspended due to CSPA."""
+    title = "Ticket suspended"
+    action = " and closed" if closed else ""
+    message = (
+        f"Ticket **#{ticket.pk}** ({ticket.title}) has been suspended{action} "
+        f"because character {ticket.creator_character.character_name} has a CSPA "
+        "charge enabled, so eve mail cannot be delivered to them. Sending messages "
+        "is disabled, but internal notes can still be added."
+    )
+    if not ticket.assignee:
+        notify_admins_throttled(
+            message_id=f"mailboard_ticket_suspended_{ticket.pk}",
+            message=f"{message}\n\n[Go to ticket]({ticket_url(ticket)})",
+            title=title,
+            level="warning",
+        )
+        return
+    notify_throttled(
+        f"ticket_suspended_{ticket.pk}",
+        ticket.assignee,
+        title,
+        f"{message}\n\n[Go to ticket]({ticket_url(ticket)})",
+        level="warning",
+    )
+    logger.info("Notified %s about suspension of ticket #%d", ticket.assignee, ticket.pk)
 
 
 def ticket_message_preview(ticket: Ticket) -> str:
@@ -302,6 +358,19 @@ def _process_mail(
         )
         return
 
+    subject = header.subject or ""
+    ticket = find_ticket_for_mail(subject, sender_id)
+    if ticket and ticket.is_suspended:
+        # Suspended tickets cannot be replied to (or reopened). Ignore the mail
+        # but make sure the ignored reply is clearly recorded in the logs.
+        logger.warning(
+            "Ignoring mail %d from character %d for suspended ticket #%d",
+            header.mail_id,
+            sender_id,
+            ticket.pk,
+        )
+        return
+
     logger.debug("Fetching full body for mail %d (sender=%d)", header.mail_id, sender_id)
     mail = esi.client.Mail.GetCharactersCharacterIdMailMailId(
         character_id=owner.character.character_id,
@@ -309,9 +378,7 @@ def _process_mail(
         token=token,
     ).result()
     body = mail.body or ""
-    subject = header.subject or ""
 
-    ticket = find_ticket_for_mail(subject, sender_id)
     if ticket:
         m = add_client_message(ticket, clean_mail_body(body, split=True), mail_id=header.mail_id)
         logger.info("Added mail %d to ticket #%d", header.mail_id, ticket.pk)
@@ -372,7 +439,12 @@ def send_pending_mails() -> None:
         )
 
     sent_count = 0
+    cancelled_ids: set[int] = set()
     for mail in pending:
+        # A previous CSPA failure may have cancelled this and other queued
+        # mails for the same ticket.
+        if mail.pk in cancelled_ids:
+            continue
         if not available:
             break
         sent = False
@@ -404,21 +476,30 @@ def send_pending_mails() -> None:
             except ESIErrorLimitException as ex:
                 logger.warning("ESI error limited, aborting mail sending: %s", ex)
                 return
-            except HTTPClientError as ex:
-                if ex.status_code in (401, 403, 520):
-                    logger.exception("Board owner %s cannot send mails, code %d", owner, ex.status_code)
+            except Exception as e:
+                if is_cspa_charge_error(e):
+                    logger.warning(
+                        "CSPA charge prevents sending mail %d to %s; handling suspension",
+                        mail.pk,
+                        mail.recipient.character_name,
+                    )
+                    cancelled_ids.update(_handle_cspa_failure(mail))
+                    break
+                if isinstance(e, HTTPClientError):
+                    if e.status_code in (401, 403, 520):
+                        logger.exception("Board owner %s cannot send mails, code %d", owner, e.status_code)
+                        failed_owners.append(str(owner))
+                        available.pop(0)
+                    else:
+                        # problem with this particular mail (e.g. invalid
+                        # recipient) - skip it and retry later
+                        logger.exception("Failed to send pending mail %d via %s", mail.pk, owner, exc_info=e)
+                        _record_mail_failure(mail)
+                        break
+                else:
+                    logger.exception("Board owner %s failed to send mail", owner, exc_info=e)
                     failed_owners.append(str(owner))
                     available.pop(0)
-                else:
-                    # problem with this particular mail (e.g. CSPA charge,
-                    # invalid recipient) - skip it and retry later
-                    logger.exception("Failed to send pending mail %d via %s", mail.pk, owner, exc_info=ex)
-                    _record_mail_failure(mail)
-                    break
-            except Exception as e:
-                logger.exception("Board owner %s failed to send mail", owner, exc_info=e)
-                failed_owners.append(str(owner))
-                available.pop(0)
         if sent:
             mail.delete()
             sent_count += 1
@@ -437,6 +518,107 @@ def send_pending_mails() -> None:
             title="Mail Board: no available board owners",
             level="danger",
         )
+
+
+def _handle_cspa_failure(mail: PendingEveMail) -> set[int]:
+    """Suspend the ticket behind a failed mail and notify the relevant people.
+
+    Returns the IDs of all pending mails that were cancelled for this ticket.
+    """
+    ticket = mail.ticket
+    if ticket is None:
+        # Standalone notifications (e.g. AccessGuard's mailboard adapter) are
+        # not tied to a support ticket. A CSPA rejection is permanent for this
+        # mail, so cancel it immediately instead of retrying forever.
+        mail_pk = mail.pk
+        logger.warning(
+            "Cancelling standalone pending mail %d to %s after CSPA charge error",
+            mail_pk,
+            mail.recipient.character_name,
+        )
+        notify_admins_throttled(
+            message_id=f"mailboard_cspa_standalone_{mail.recipient.character_id}",
+            message=(
+                f"Mail Board cancelled a queued eve mail to {mail.recipient.character_name} "
+                "because the character has a CSPA charge enabled and ESI rejected delivery."
+            ),
+            title="Mail Board: eve mail blocked by CSPA charge",
+            level="warning",
+        )
+        mail.delete()
+        return {mail_pk}
+
+    has_staff_messages = ticket.messages.filter(type=TicketMessage.TYPE_STAFF).exists()
+    has_client_messages = ticket.messages.filter(type=TicketMessage.TYPE_CLIENT).exists()
+    is_closing_mail = mail.content == build_close_mail_body(ticket)
+    if is_closing_mail:
+        scenario = "close"
+        discord_reason = (
+            f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+            "The closing mail could not be sent; the ticket remains closed and is suspended."
+        )
+    elif ticket.source == Ticket.SOURCE_MAIL and not has_staff_messages:
+        scenario = "new_mail"
+        discord_reason = (
+            f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+            "The confirmation mail was cancelled and the ticket has been suspended."
+        )
+    elif ticket.source == Ticket.SOURCE_STAFF and not has_client_messages:
+        scenario = "contact"
+        discord_reason = (
+            f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+            "The outreach mail could not be sent; the ticket has been suspended and closed."
+        )
+    else:
+        scenario = "reply"
+        discord_reason = (
+            f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+            "Sending the staff reply failed and the ticket has been suspended."
+        )
+
+    reopened = scenario == "reply" and ticket.is_closed
+    if reopened:
+        discord_reason = (
+            f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+            "The send-and-close mail could not be sent; the ticket has been reopened and suspended."
+        )
+
+    with transaction.atomic():
+        cancelled_ids = set(PendingEveMail.objects.filter(ticket=ticket).values_list("pk", flat=True))
+        PendingEveMail.objects.filter(ticket=ticket).delete()
+        ticket.is_suspended = True
+        update_fields = ["is_suspended", "updated_at"]
+        if scenario == "contact":
+            # Contact outreach failed before any communication was established:
+            # close the ticket without ever queueing a closing mail.
+            ticket.is_closed = True
+            ticket.has_new_messages = False
+            ticket.is_locked = False
+            update_fields = [
+                "is_suspended",
+                "is_closed",
+                "has_new_messages",
+                "is_locked",
+                "updated_at",
+            ]
+        elif reopened:
+            # "Send and close" closed the ticket immediately. Since the staff
+            # reply could not be delivered, reopen it while suspending it.
+            ticket.is_closed = False
+            update_fields.append("is_closed")
+        ticket.save(update_fields=update_fields)
+
+    logger.warning(
+        "Suspended ticket #%d after CSPA charge error sending mail %d to %s (scenario=%s)",
+        ticket.pk,
+        mail.pk,
+        mail.recipient.character_name,
+        scenario,
+    )
+    if scenario in ("reply", "contact", "close"):
+        notify_ticket_owner_about_suspension(ticket, closed=scenario in ("contact", "close"))
+    notify_ticket_suspended_webhooks(ticket.pk, discord_reason)
+    return cancelled_ids
 
 
 def _record_mail_failure(mail: PendingEveMail) -> None:
@@ -565,6 +747,95 @@ def notify_ticket_webhooks(ticket_id: int) -> None:
             )
     logger.info(
         "Notified %d/%d webhook(s) for ticket #%d",
+        notified,
+        len(webhooks),
+        ticket.pk,
+    )
+
+
+@shared_task
+def notify_ticket_suspended_webhooks(ticket_id: int, reason: str = "") -> None:
+    """Notify all Discord webhooks listening for the suspended ticket's category."""
+    try:
+        ticket = Ticket.objects.select_related("category", "creator_character").get(pk=ticket_id)
+    except Ticket.DoesNotExist:
+        logger.warning("notify_ticket_suspended_webhooks: ticket #%d does not exist", ticket_id)
+        return
+    webhooks = DiscordWebhook.webhooks_for_category(ticket.category)
+    if not webhooks:
+        logger.debug(
+            "No Discord webhooks configured for suspended ticket #%d category %s",
+            ticket.pk,
+            ticket.category,
+        )
+        return
+
+    url = ticket_url(ticket)
+    description = reason or (
+        f"Character {ticket.creator_character.character_name} has a CSPA charge enabled. "
+        "The ticket has been suspended."
+    )
+    payload = {
+        "username": "Mail Board",
+        "embeds": [
+            {
+                "url": url,
+                "title": truncate(
+                    f"Ticket #{ticket.pk} suspended (CSPA charge): {ticket.title}",
+                    DISCORD_EMBED_TITLE_MAX,
+                ),
+                "description": truncate(description, DISCORD_EMBED_DESC_MAX),
+                "color": 0xE67E22,
+                "fields": [
+                    {
+                        "name": "Category",
+                        "value": ticket.category.name if ticket.category else "Other",
+                        "inline": True,
+                    },
+                    {
+                        "name": "Creator",
+                        "value": ticket.creator_character.character_name,
+                        "inline": True,
+                    },
+                    {
+                        "name": "Source",
+                        "value": ticket.get_source_display(),
+                        "inline": True,
+                    },
+                ],
+            }
+        ],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "style": 5,
+                        "label": "Go to ticket",
+                        "url": url,
+                    }
+                ],
+            }
+        ],
+    }
+    notified = 0
+    for webhook in webhooks:
+        try:
+            p = payload.copy()
+            if webhook.mention:
+                p["content"] = webhook.mention
+            response = requests.post(webhook.url, json=p, timeout=15)
+            response.raise_for_status()
+            notified += 1
+        except requests.RequestException:
+            logger.exception(
+                "Failed to notify webhook %s about suspended ticket #%d",
+                webhook.name,
+                ticket.pk,
+            )
+    logger.info(
+        "Notified %d/%d webhook(s) about suspended ticket #%d",
         notified,
         len(webhooks),
         ticket.pk,

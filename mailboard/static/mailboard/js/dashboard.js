@@ -29,6 +29,7 @@
     const ticketCategoryEl = document.getElementById("mb-ticket-category");
     const ticketAssigneeEl = document.getElementById("mb-ticket-assignee");
     const lockNoticeEl = document.getElementById("mb-lock-notice");
+    const suspendedNoticeEl = document.getElementById("mb-suspended-notice");
     const lockBtn = document.getElementById("mb-btn-lock");
     const pagePrevBtn = document.getElementById("mb-page-prev");
     const pageNextBtn = document.getElementById("mb-page-next");
@@ -75,6 +76,9 @@
             : '<span class="badge bg-success ms-1">Open</span>';
         if (ticket.is_locked) {
             html += '<span class="badge bg-dark ms-1">&#128274; Locked</span>';
+        }
+        if (ticket.is_suspended) {
+            html += '<span class="badge bg-danger ms-1">Suspended</span>';
         }
         if (ticket.assignee) {
             html +=
@@ -255,11 +259,15 @@
         titleEl.textContent = "#" + ticket.id + " " + ticket.title;
         badgesEl.innerHTML = badges(ticket);
         const isClosed = !!ticket.is_closed;
+        const isSuspended = !!ticket.is_suspended;
+        suspendedNoticeEl.classList.toggle("d-none", !isSuspended);
         // a lock only stops non-owners who are not admins
         const lockedAgainstMe =
             !!ticket.is_locked && ticket.assignee_id !== userId && !isAdmin;
-        document.getElementById("mb-btn-send").classList.toggle("d-none", isClosed);
-        document.getElementById("mb-btn-send-close").classList.toggle("d-none", isClosed);
+        // suspended tickets cannot send messages: remove the unavailable buttons
+        const sendHidden = isClosed || isSuspended;
+        document.getElementById("mb-btn-send").classList.toggle("d-none", sendHidden);
+        document.getElementById("mb-btn-send-close").classList.toggle("d-none", sendHidden);
         document.getElementById("mb-btn-close").classList.toggle("d-none", isClosed);
         document.getElementById("mb-btn-send").disabled = lockedAgainstMe;
         document.getElementById("mb-btn-send-close").disabled = lockedAgainstMe;
@@ -335,6 +343,16 @@
 
     function submitAction(action) {
         if (!currentTicketId) {
+            return;
+        }
+        if (
+            currentTicket &&
+            currentTicket.is_suspended &&
+            (action === "send" || action === "send_close")
+        ) {
+            showError(
+                "This ticket is suspended; messages cannot be sent. Only internal notes may be added."
+            );
             return;
         }
         if (

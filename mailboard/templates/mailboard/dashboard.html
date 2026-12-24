@@ -53,7 +53,7 @@
                 </div>
                 <div class="d-flex justify-content-between align-items-center mb-2 pb-2 border-bottom"
                      id="mb-ticket-pager">
-                    <button type="button" class="btn btn-sm btn-outline-secondary" id="mb-page-prev">
+                    <button type="button" class="btn btn-sm btn-secondary" id="mb-page-prev">
                         {% translate "Previous" %}
                     </button>
                     <span class="d-flex align-items-center gap-1">
@@ -70,7 +70,7 @@
                                inputmode="numeric">
                         <span class="text-muted small mb-page-info" id="mb-page-info"></span>
                     </span>
-                    <button type="button" class="btn btn-sm btn-outline-secondary" id="mb-page-next">
+                    <button type="button" class="btn btn-sm btn-secondary" id="mb-page-next">
                         {% translate "Next" %}
                     </button>
                 </div>
@@ -115,6 +115,9 @@
                             {% endif %}
                         </div>
                         <div class="alert alert-warning py-2 d-none" id="mb-lock-notice"></div>
+                        <div class="alert alert-danger py-2 d-none" id="mb-suspended-notice">
+                            {% translate "This ticket is suspended because the character has a CSPA charge enabled. Messages cannot be sent; only internal notes can be added. Closing the ticket will not send a closing mail." %}
+                        </div>
                         <div id="mb-messages" class="mb-3"></div>
                         <div class="mb-2">
                             <textarea class="form-control" id="mb-reply-content" rows="4"

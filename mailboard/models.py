@@ -99,6 +99,15 @@ class Ticket(models.Model):
             "respond, change the category or close the ticket."
         ),
     )
+    is_suspended = models.BooleanField(
+        default=False,
+        editable=False,
+        help_text=(
+            "Suspended tickets cannot have messages sent to the client "
+            "(only internal notes may be added). This is set automatically "
+            "when a mail fails because the recipient requires a CSPA charge."
+        ),
+    )
     has_new_messages = models.BooleanField(
         default=False,
         help_text="Set when a new client message arrives, cleared when staff responds.",
@@ -215,6 +224,13 @@ class BoardOwner(models.Model):
 class PendingEveMail(models.Model):
     """An outgoing eve mail waiting to be sent via a board owner character."""
 
+    ticket = models.ForeignKey(
+        Ticket,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="pending_eve_mails",
+    )
     recipient = models.ForeignKey(EveCharacter, on_delete=models.CASCADE, related_name="+")
     subject = models.CharField(max_length=ESI_MAIL_MAX_SUBJECT)
     content = models.TextField(max_length=ESI_MAIL_MAX_BODY)

@@ -36,12 +36,13 @@ class TicketAdmin(admin.ModelAdmin):
         "source",
         "is_closed",
         "is_locked",
+        "is_suspended",
         "has_new_messages",
         "created_at",
     )
-    list_filter = ("is_closed", "is_locked", "has_new_messages", "source", "category")
+    list_filter = ("is_closed", "is_locked", "is_suspended", "has_new_messages", "source", "category")
     search_fields = ("title", "creator_character__character_name")
-    readonly_fields = ("mail_key", "created_at", "updated_at")
+    readonly_fields = ("mail_key", "is_suspended", "created_at", "updated_at")
     inlines = (TicketMessageInline,)
 
 

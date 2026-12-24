@@ -77,6 +77,8 @@ def add_client_message(ticket: Ticket, content: str, mail_id=None) -> TicketMess
 
 def add_staff_message(ticket: Ticket, user, content: str) -> TicketMessage:
     """Append a staff message to a ticket and queue the eve mail reply."""
+    if ticket.is_suspended:
+        raise ValueError("Cannot send messages on a suspended ticket.")
     message = TicketMessage.objects.create(
         ticket=ticket,
         type=TicketMessage.TYPE_STAFF,
@@ -86,6 +88,7 @@ def add_staff_message(ticket: Ticket, user, content: str) -> TicketMessage:
     ticket.has_new_messages = False
     ticket.save(update_fields=["has_new_messages", "updated_at"])
     PendingEveMail.objects.create(
+        ticket=ticket,
         recipient=ticket.creator_character,
         subject=build_reply_subject(ticket),
         content=build_mail_body(ticket),
@@ -97,6 +100,7 @@ def queue_confirmation_mail(ticket: Ticket) -> PendingEveMail:
     """Queue the confirmation mail sent when a ticket is created from a mail."""
     body = CONFIRMATION_BODY.format(title=truncate(ticket.title, 200), tag=ticket.mail_tag)
     return PendingEveMail.objects.create(
+        ticket=ticket,
         recipient=ticket.creator_character,
         subject=build_reply_subject(ticket),
         content=truncate(body, ESI_MAIL_MAX_BODY),
@@ -146,10 +150,20 @@ def create_staff_ticket(*, title, target_character, user, content, category=None
     return ticket
 
 
-def queue_closed_mail(ticket: Ticket) -> PendingEveMail:
+def build_close_mail_body(ticket: Ticket) -> str:
+    """Body of the ticket-closed notification mail."""
     body = CLOSE_BODY.format(title=truncate(ticket.title, 200))
+    return truncate(body, ESI_MAIL_MAX_BODY)
+
+
+def queue_closed_mail(ticket: Ticket) -> PendingEveMail | None:
+    """Queue the ticket-closed notification mail, unless the ticket is suspended."""
+    if ticket.is_suspended:
+        logger.info("Not queueing closing mail for suspended ticket #%d", ticket.pk)
+        return None
     return PendingEveMail.objects.create(
+        ticket=ticket,
         recipient=ticket.creator_character,
         subject=build_reply_subject(ticket),
-        content=truncate(body, ESI_MAIL_MAX_BODY),
+        content=build_close_mail_body(ticket),
     )
